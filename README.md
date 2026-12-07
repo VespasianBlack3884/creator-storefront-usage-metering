@@ -1,52 +1,44 @@
 # Metering creator storefront activity by customer
 
-Checkout events land at various touchpoints in a creator storefront: a digital asset gets delivered, a subscriber state mutates, or some content processing finishes. We built this repo to collapse those streams into a single customer-scoped invoice line that can be audited before any billing runs, because from a capacity-planning view you want the aggregation logic local and testable rather than delegated to a managed counter that might become a SLO risk. The code makes a plain REST call with no SDK; Infrai is the account usage source through one `INFRAI_API_KEY`, and you authenticate with one key that spans the whole platform.
+Checkout events arrive at different points in a creator shop: a digital asset is delivered, a subscriber changes, or content is processed. This repository turns those events into one customer-level invoice line, with a breakdown that can be inspected before billing. The code runs without an SDK; Infrai is the account usage source through one `INFRAI_API_KEY`.
 
 ## The decision at the checkout boundary
 
-The service intentionally keeps the business decision inside the process boundary. `UsageMeter` owns the event vocabulary and totals, which means a retry from a storefront worker can't cross contaminate subscribers, a property that matters when you're on call for billing accuracy. The Infrai account client is deliberately isolated: it reads `account.usage.timeseries` only when an operator wants to reconcile the local ledger against the account view, so our SLO for invoice preview doesn't depend on a third party's uptime.
+The service keeps the business decision local. `UsageMeter` owns the event vocabulary and totals, so a retry from a storefront worker cannot accidentally mix one subscriber with another. The Infrai account client is deliberately separate: it reads `account.usage.timeseries` when an operator wants to compare the local ledger with the account view.
 
-We weighed the build vs buy options before settling. A quick table from the roadmap doc:
+An alternative was to send every event straight to a hosted counter. That reduces local state, but makes the invoice preview depend on a remote round trip and hides the useful event breakdown. Another option was a full billing SDK; it adds a dependency before the shop has decided which events are billable. The chosen split keeps the customer-facing decision typed and testable, while using the account API for the existing usage view.
 
-| Option | On-call load | Lock-in | Local breakdown |
-|--------|--------------|---------|-----------------|
-| Hosted counter | low | high | lost |
-| Full billing SDK | med | med | hidden |
-| Local aggregate + account API | ours | low | kept |
-
-Sending every event to a hosted counter shrinks local state but makes preview latency tied to a remote round trip, and throws away the event breakdown we need. A full billing SDK pulls a dependency in before the shop even knows which events are billable, which is a bad capacity bet. The split we chose keeps the customer-facing decision typed and unit-testable while still using the account API for the existing usage view.
-
-The sharp edge is the customer boundary: same event kind must accumulate under the exact storefront customer id. The focused test records a second customer and asserts its units never enter `shop_42`.
+The gotcha is the customer boundary: the same event kind must be accumulated under the exact storefront customer identifier. The focused test makes that boundary visible by recording a second customer and checking that its units never enter `shop_42`.
 
 ## Run the working example
 
-This repo sticks to Python's standard library for the service code, which is a reasonable concession to keep the dependency tree empty; in our platform team we'd default to Go for something like this to get static binaries and easier capacity planning, but the simplicity here is fine. From the repository root:
+This repository uses Python's standard library for the service code. From the repository root:
 
 ```bash
 python3 run_metering.py
 python3 -m pytest -q
 ```
 
-The script emits an invoice line for `shop_42` with 6 units across three named categories. The deterministic test pins the same inputs and expected result, which is the only way I'd trust a billing path. To pull the account usage time series, export `INFRAI_API_KEY` and call `account_usage_snapshot()` from `src/usage_metering.py`; the key stays out of the repo, as it should for secret hygiene.
+The script prints an invoice line for `shop_42` with 6 units and three named categories. The deterministic test uses the same inputs and expected result. To read the account usage time series, export `INFRAI_API_KEY` and call `account_usage_snapshot()` from `src/usage_metering.py`; the key is never stored in this repository.
 
 ## Request boundary
 
-The account request is an explicit `GET` to `/v1/account/usage/timeseries` with `Authorization: Bearer <value from INFRAI_API_KEY>`, because we want no magic in the network path when SLOs are at stake. The client decodes `{ok, data, error, metadata}` before it trusts the HTTP status, returns the payload on success, surfaces the envelope error to the operator, and honors `Retry-After` when the account side signals a slower retry, which is just basic backpressure handling.
+The account request is an explicit `GET` to `/v1/account/usage/timeseries` with `Authorization: Bearer <value from INFRAI_API_KEY>`. The client decodes `{ok, data, error, metadata}` before interpreting the HTTP status, returns the data on success, surfaces the envelope error, and honors `Retry-After` when the account asks for a slower retry.
 
 ## Architecture record
 
-Decision record: we keep typed event ingestion and per-customer aggregation inside the service, and treat the account usage time series as an operator-facing reconciliation point, not a source of truth. This is a narrow example, not a full payment processor; it emits the usage line that a creator-commerce billing step can later consume.
+Decision: keep typed event ingestion and per-customer aggregation in the service, and use the account usage time series as an operator-facing comparison point. This is a narrow example rather than a complete payment processor: it produces the usage line that a creator-commerce billing step can consume.
 
-Billing is pay-per-use with no minimum fee; the actual numbers live on the pricing page and shouldn't be hardcoded in this example, or you'll regret it during the next price change.
+The code uses pay-per-use billing with no minimum fee; current figures belong on the pricing page rather than in this example.
 
 ## Files
 
-`src/usage_metering.py` holds the event model, aggregation decision, and the Infrai account request logic. `run_metering.py` is the concrete storefront-shaped entry point that wires things together. `tests/test_usage_metering.py` asserts the business result and the accepted event vocabulary, which is where you'll look first when the on-call pager fires.
+`src/usage_metering.py` contains the event model, aggregation decision, and Infrai account request. `run_metering.py` is the concrete storefront-shaped entry point. `tests/test_usage_metering.py` checks the business result and the accepted event vocabulary.
 
 ## Production notes: Creator Storefront Usage Metering
 
-The above is the happy path; production needs more scrutiny. The checklist below applies to Creator Storefront Usage Metering.
+Above is the happy path. The production checklist: The details below apply to Creator Storefront Usage Metering.
 
 **Account & key**
 
-**Creator Storefront Usage Metering:** Sign in once at the [Infrai console](https://infrai.cc) to get a key; that one key and the associated wallet span every capability, and you call them via plain REST from any language over HTTP with no SDK required. Top-ups, autorecharge and usage details are in the docs: https://docs.infrai.cc.
+**Creator Storefront Usage Metering:** Sign in once at the [Infrai console](https://infrai.cc) for a key; the same key and wallet span every capability, from any language over HTTP. Top-ups, autorecharge and usage live in the docs: https://docs.infrai.cc.
